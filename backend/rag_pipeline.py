@@ -7,6 +7,9 @@ from datetime import datetime
 
 from pypdf import PdfReader
 import docx
+import pandas as pd
+from PIL import Image
+import pytesseract
 
 try:
     from langchain_huggingface import HuggingFaceEmbeddings
@@ -42,6 +45,7 @@ CRITICAL RULES FOR "supplemental_knowledge_answer":
 2. Avoid generic boilerplate; make every point relevant to the exact question asked.
 3. Keep the tone helpful, professional, and clear."""
 
+
 class DocumentRAGPipeline:
     def __init__(self, session_id: str, api_key: Optional[str] = None):
         self.session_id = session_id
@@ -50,6 +54,52 @@ class DocumentRAGPipeline:
         self.metadata: Optional[DocumentMetadata] = None
         self.vectorstore = None
         self.retriever = None
+
+    def _parse_spreadsheet(self, file_bytes: bytes, ext: str) -> List[Dict[str, Any]]:
+        """Extracts text per sheet (for .xlsx/.xls) or single table (for .csv)."""
+        pages: List[Dict[str, Any]] = []
+        bio = io.BytesIO(file_bytes)
+
+        if ext == "csv":
+            sheets = {"Sheet1": pd.read_csv(bio)}
+        else:
+            # pandas reads all sheets into a dict when sheet_name=None
+            sheets = pd.read_excel(bio, sheet_name=None)
+
+        for idx, (sheet_name, df) in enumerate(sheets.items(), start=1):
+            df = df.dropna(how="all").fillna("")
+            if df.empty:
+                continue
+
+            row_lines = []
+            for row_num, (_, row) in enumerate(df.iterrows(), start=1):
+                pairs = [f"{col}: {val}" for col, val in row.items() if str(val).strip() != ""]
+                if pairs:
+                    row_lines.append(f"Row {row_num}: " + " | ".join(pairs))
+
+            if row_lines:
+                sheet_text = f"Sheet: {sheet_name}\n\n" + "\n\n".join(row_lines)
+                pages.append({"page_number": idx, "text": sheet_text})
+
+        return pages
+
+    def _parse_image(self, file_bytes: bytes) -> Tuple[List[Dict[str, Any]], bool]:
+        """Runs OCR on an image and returns pages plus a scanned/low-text flag."""
+        image = Image.open(io.BytesIO(file_bytes))
+        # Convert palette/RGBA images so Tesseract and vision models handle them cleanly
+        if image.mode not in ("RGB", "L"):
+            image = image.convert("RGB")
+
+        ocr_text = (pytesseract.image_to_string(image) or "").strip()
+        is_low_text = len(ocr_text) < 20
+
+        if not ocr_text:
+            return [], True
+
+        # Split into paragraphs so chunk_and_index chunks cleanly
+        paragraphs = [p.strip() for p in re.split(r"\n\s*\n", ocr_text) if p.strip()]
+        formatted_text = "\n\n".join(paragraphs) if paragraphs else ocr_text
+        return [{"page_number": 1, "text": formatted_text}], is_low_text
 
     def parse_document(self, file_bytes: bytes, filename: str) -> Tuple[List[Dict[str, Any]], int, bool]:
         ext = filename.split(".")[-1].lower()
@@ -110,6 +160,14 @@ class DocumentRAGPipeline:
             if len(raw_text.strip()) < 20:
                 is_scanned_warning = True
 
+        elif ext in ("xlsx", "xls", "csv"):
+            pages = self._parse_spreadsheet(file_bytes, ext)
+            total_pages = len(pages) or 1
+
+        elif ext in ("png", "jpg", "jpeg", "webp"):
+            pages, is_scanned_warning = self._parse_image(file_bytes)
+            total_pages = len(pages) or 1
+
         else:
             raise ValueError(f"Unsupported format: .{ext}")
 
@@ -117,7 +175,7 @@ class DocumentRAGPipeline:
 
     def chunk_and_index(self, file_bytes: bytes, filename: str) -> DocumentMetadata:
         pages, total_pages, is_scanned = self.parse_document(file_bytes, filename)
-        
+
         chunk_items: List[ChunkItem] = []
         chk_count = 1
 
